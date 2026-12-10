@@ -48,11 +48,8 @@ https://cdn.jsdelivr.net/gh/islofffkin/autoskip@main/autoskip.js
 `Content-Type: application/javascript`, поэтому тег `<script>` его выполняет.
 
 jsDelivr кеширует ветку; после обновления файла адрес может отдавать старую копию до
-нескольких часов. Чтобы зафиксировать версию, используйте тег вместо `@main`:
-
-```
-https://cdn.jsdelivr.net/gh/islofffkin/autoskip@v1/autoskip.js
-```
+нескольких часов. Чтобы закрепить конкретную версию, используйте коммит вместо ветки:
+`https://cdn.jsdelivr.net/gh/islofffkin/autoskip@<commit>/autoskip.js`.
 
 ### Вариант 2: своим файлом в Lampac (Docker)
 
