@@ -134,6 +134,7 @@ function emitter() {
 }
 
 const store = new Map();
+store.set('autoskip_auto', 'true');
 store.set('autoskip_111_s1_e1', JSON.stringify({
     ts: Date.now(),
     segments: [{ type: 'intro', start: 100, end: 200, source: 'both' }]
@@ -205,9 +206,10 @@ setTimeout(() => {
     const button = document.player.querySelector('.autoskip-btn');
 
     assert.ok(button, 'кнопка должна появиться в .player');
-    assert.strictEqual(button.querySelector('.autoskip-btn__text').textContent, 'Пропустить заставку');
+    assert.strictEqual(button.querySelector('.autoskip-btn__text').textContent, 'Пропуск через');
     assert.strictEqual(button.classList.contains('autoskip-hide'), false);
     assert.strictEqual(controllerName, 'autoskip', 'OK должен обрабатывать контроллер плагина');
+    assert.strictEqual(button.handlers.click, undefined, 'свой click-обработчик не нужен: клик Lampa шлёт как hover:enter');
 
     button.dispatch('hover:enter');
 
@@ -219,10 +221,22 @@ setTimeout(() => {
     assert.deepStrictEqual(seeks, [200, 150], 'повторный OK возвращает на момент пропуска');
     assert.strictEqual(button.classList.contains('autoskip-hide'), true);
 
+    // После возврата сегмент снова доступен, но уже без автопропуска
+    Lampa.PlayerVideo.listener.send('timeupdate', { current: 150 });
+
+    assert.strictEqual(button.classList.contains('autoskip-hide'), false, 'кнопка должна появиться снова');
+    assert.strictEqual(button.querySelector('.autoskip-btn__text').textContent, 'Пропустить заставку');
+    assert.strictEqual(button.querySelector('.autoskip-btn__hint').textContent, 'OK');
+
+    button.dispatch('hover:enter');
+
+    assert.deepStrictEqual(seeks, [200, 150, 200], 'ручная кнопка тоже пропускает');
+    assert.strictEqual(button.querySelector('.autoskip-btn__text').textContent, 'Вернуть');
+
     const bands = document.panel.querySelectorAll('.autoskip-band');
     assert.strictEqual(bands.length, 1, 'на таймлайне должна быть фиолетовая полоса');
     assert.strictEqual(bands[0].style.left, (100 / 3000 * 100) + '%');
 
-    console.log('smoke ok: кнопка, пропуск, возврат, полоса, встроенный пропуск выключен');
+    console.log('smoke ok: автопропуск, возврат, повторная кнопка, клик без двойного вызова, полоса');
 }, 10);
 

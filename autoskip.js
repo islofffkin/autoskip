@@ -482,14 +482,8 @@
         el.innerHTML = '<span class="autoskip-btn__text"></span><span class="autoskip-btn__hint"></span>' +
             '<span class="autoskip-btn__progress"><span class="autoskip-btn__line"></span></span>';
 
-        // Штатная навигация Lampa: когда контроллер на нашей кнопке, OK приходит сюда
+        // OK с пульта и клик мышью Lampa сама приводит к hover:enter
         el.addEventListener('hover:enter', function () { ui.press(); });
-
-        el.addEventListener('click', function (e) {
-            e.preventDefault();
-            e.stopPropagation();
-            ui.press();
-        });
 
         ui.el = el;
         ui.text = el.querySelector('.autoskip-btn__text');
@@ -618,25 +612,31 @@
 
         seek(to);
 
-        state.skip = { from: from };
+        state.skip = { from: from, seg: seg };
 
         showButton({
             label: 'Вернуть',
             mode: 'return',
             seconds: LIMITS.return_countdown,
             onPress: function () {
-                var back = state.skip && state.skip.from;
+                var pending = state.skip;
 
                 state.skip = null;
                 hideButton();
 
-                if (back != null) seek(back);
+                if (!pending) return;
+
+                // Возвращаем сегмент в работу: кнопка появится снова, но уже ручная
+                pending.seg.done = false;
+                pending.seg.manual = true;
+
+                seek(pending.from);
             }
         });
     }
 
     function offer(seg) {
-        if (isAuto()) {
+        if (isAuto() && !seg.manual) {
             showButton({
                 label: 'Пропуск через',
                 mode: 'skip',
