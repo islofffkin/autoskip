@@ -1,0 +1,826 @@
+/*
+ * autoskip — пропуск заставок, рекапов, титров и превью в Lampa.
+ *
+ * Сегмент предлагается только когда источники согласны (или один источник
+ * подтверждён голосами). Тайминги: TheIntroDB v4 + IntroHater.
+ */
+(function () {
+    'use strict';
+
+    var VERSION = '1.0.0';
+
+    var LIMITS = {
+        overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
+        min_length: 5,            // сегменты короче не предлагаем: это лого/бамперы
+        introdb_submissions: 2,   // минимум отправок TheIntroDB для одиночного сегмента
+        introdb_confidence: 0.7,  // минимум confidence TheIntroDB для одиночного сегмента
+        introhater_votes: 2,      // минимум голосов IntroHater для одиночного сегмента
+        cache_days: 7,
+        cache_max: 120,
+        auto_countdown: 4,
+        return_countdown: 4,
+        request_timeout: 5000
+    };
+
+    var TYPES = ['intro', 'recap', 'credits', 'preview'];
+
+    var LABELS = {
+        intro: 'Пропустить заставку',
+        recap: 'Пропустить рекап',
+        credits: 'Пропустить титры',
+        preview: 'Пропустить превью'
+    };
+
+    // ===== чистые функции: проверяются autoskip.test.cjs =====
+
+    function parseTheIntroDb(json) {
+        var out = [];
+
+        if (!json) return out;
+
+        TYPES.forEach(function (type) {
+            var list = json[type];
+
+            if (!list || !list.length) return;
+
+            list.forEach(function (s) {
+                if (!s) return;
+
+                var start = s.start_ms == null ? 0 : s.start_ms / 1000;
+                var end = s.end_ms == null ? null : s.end_ms / 1000;
+
+                // end_ms = 0 значит «сегмента нет», null — открытый конец (титры до конца файла)
+                if (end !== null && end <= start) return;
+
+                out.push({
+                    type: type,
+                    start: start,
+                    end: end,
+                    submissions: s.submission_count || 0,
+                    confidence: s.confidence == null ? 0 : s.confidence
+                });
+            });
+        });
+
+        return out;
+    }
+
+    function labelType(label) {
+        var l = String(label || '').toLowerCase();
+
+        if (l.indexOf('credit') !== -1 || l === 'ed' || l.indexOf('outro') !== -1) return 'credits';
+        if (l.indexOf('recap') !== -1) return 'recap';
+        if (l.indexOf('preview') !== -1) return 'preview';
+        if (l.indexOf('intro') !== -1) return 'intro';
+
+        return null;
+    }
+
+    function parseIntroHater(json) {
+        var out = [];
+
+        if (!Array.isArray(json)) return out;
+
+        json.forEach(function (s) {
+            if (!s) return;
+
+            var type = labelType(s.label);
+            if (!type) return;
+
+            var start = parseFloat(s.start);
+            var end = parseFloat(s.end);
+
+            if (isNaN(start) || isNaN(end) || end <= start) return;
+
+            out.push({
+                type: type,
+                start: start,
+                end: end,
+                votes: s.votes || 0,
+                verified: s.verified === true
+            });
+        });
+
+        return out;
+    }
+
+    function overlapRatio(a, b) {
+        var aEnd = a.end == null ? Infinity : a.end;
+        var bEnd = b.end == null ? Infinity : b.end;
+
+        var start = Math.max(a.start, b.start);
+        var end = Math.min(aEnd, bEnd);
+        var inter = end - start;
+
+        if (!isFinite(start) || inter <= 0) return 0;
+
+        var shorter = Math.min(aEnd - a.start, bEnd - b.start);
+
+        if (!isFinite(shorter) || shorter <= 0) return 0;
+
+        return inter / shorter;
+    }
+
+    function median(values) {
+        var sorted = values.slice().sort(function (x, y) { return x - y; });
+        var mid = Math.floor(sorted.length / 2);
+
+        return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    }
+
+    function trustedTheIntroDb(seg) {
+        return seg.submissions >= LIMITS.introdb_submissions && seg.confidence >= LIMITS.introdb_confidence;
+    }
+
+    function trustedIntroHater(seg) {
+        return seg.verified || seg.votes >= LIMITS.introhater_votes;
+    }
+
+    function ofType(list, type) {
+        return list.filter(function (s) { return s.type === type; });
+    }
+
+    function bestPair(a, b) {
+        var best = null;
+        var bestRatio = 0;
+
+        a.forEach(function (x) {
+            b.forEach(function (y) {
+                var ratio = overlapRatio(x, y);
+
+                if (ratio >= LIMITS.overlap && ratio > bestRatio) {
+                    bestRatio = ratio;
+                    best = [x, y];
+                }
+            });
+        });
+
+        return best;
+    }
+
+    function combine(a, b) {
+        return {
+            type: a.type,
+            start: Math.round(median([a.start, b.start])),
+            end: a.end == null || b.end == null ? null : Math.round(median([a.end, b.end])),
+            source: 'both'
+        };
+    }
+
+    function single(seg, source) {
+        return {
+            type: seg.type,
+            start: Math.round(seg.start),
+            end: seg.end == null ? null : Math.round(seg.end),
+            source: source
+        };
+    }
+
+    // Согласие двух источников либо один подтверждённый. Иначе — ничего.
+    function mergeSources(theintrodb, introhater) {
+        var out = [];
+
+        TYPES.forEach(function (type) {
+            var a = ofType(theintrodb, type);
+            var b = ofType(introhater, type);
+
+            if (a.length && b.length) {
+                var pair = bestPair(a, b);
+
+                if (pair) out.push(combine(pair[0], pair[1]));
+
+                return;
+            }
+
+            var trusted;
+
+            if (a.length) {
+                trusted = a.filter(trustedTheIntroDb).sort(function (x, y) { return y.confidence - x.confidence; })[0];
+                if (trusted) out.push(single(trusted, 'theintrodb'));
+                return;
+            }
+
+            if (b.length) {
+                trusted = b.filter(trustedIntroHater).sort(function (x, y) {
+                    return (y.verified ? 1 : 0) - (x.verified ? 1 : 0) || y.votes - x.votes;
+                })[0];
+
+                if (trusted) out.push(single(trusted, 'introhater'));
+            }
+        });
+
+        return out.filter(function (seg) {
+            return seg.end == null || seg.end - seg.start >= LIMITS.min_length;
+        });
+    }
+
+    function findSegment(list, time) {
+        for (var i = 0; i < list.length; i++) {
+            var seg = list[i];
+
+            if (time >= seg.start && (seg.end == null || time < seg.end)) return seg;
+        }
+
+        return null;
+    }
+
+    if (typeof module === 'object' && module.exports) {
+        module.exports = {
+            LIMITS: LIMITS,
+            parseTheIntroDb: parseTheIntroDb,
+            parseIntroHater: parseIntroHater,
+            mergeSources: mergeSources,
+            overlapRatio: overlapRatio,
+            findSegment: findSegment
+        };
+
+        return;
+    }
+
+    // ===== браузерная часть =====
+
+    var state = {
+        segments: [],
+        active: null,
+        skip: null,
+        token: 0
+    };
+
+    function isEnabled() {
+        return window.Lampa.Storage.field('autoskip_enabled') !== false;
+    }
+
+    function isAuto() {
+        return window.Lampa.Storage.field('autoskip_auto') === true;
+    }
+
+    function isTypeEnabled(type) {
+        return window.Lampa.Storage.field('autoskip_type_' + type) !== false;
+    }
+
+    // Встроенный пропуск Lampa выключаем, пока плагин включён.
+    function applyBuiltin() {
+        try {
+            var Storage = window.Lampa.Storage;
+            var saved = localStorage.getItem('autoskip_builtin');
+
+            if (isEnabled()) {
+                if (Storage.get('player_segments_skip', 'auto') !== 'none') {
+                    if (saved === null) localStorage.setItem('autoskip_builtin', Storage.get('player_segments_skip', 'auto'));
+                    Storage.set('player_segments_skip', 'none');
+                }
+            }
+            else if (saved !== null) {
+                Storage.set('player_segments_skip', saved);
+                localStorage.removeItem('autoskip_builtin');
+            }
+        }
+        catch (e) { /* хранилище недоступно — плагин всё равно работает */ }
+    }
+
+    // ===== запросы и кеш =====
+
+    function fetchJson(url, timeout) {
+        return new Promise(function (resolve) {
+            var done = false;
+
+            function finish(value) {
+                if (!done) {
+                    done = true;
+                    resolve(value);
+                }
+            }
+
+            try {
+                var xhr = new XMLHttpRequest();
+
+                xhr.open('GET', url, true);
+                xhr.timeout = timeout;
+                xhr.setRequestHeader('Accept', 'application/json');
+                xhr.onload = function () {
+                    var body = null;
+
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        try { body = JSON.parse(xhr.responseText); } catch (e) { body = null; }
+                    }
+
+                    finish(body);
+                };
+                xhr.onerror = xhr.ontimeout = function () { finish(null); };
+                xhr.send();
+            }
+            catch (e) {
+                finish(null);
+            }
+        });
+    }
+
+    function cacheKey(meta) {
+        return 'autoskip_' + (meta.tmdb || meta.imdb) + '_s' + meta.season + '_e' + meta.episode;
+    }
+
+    function cacheGet(key) {
+        try {
+            var raw = localStorage.getItem(key);
+
+            if (!raw) return null;
+
+            var item = JSON.parse(raw);
+
+            if (!item || !item.ts || Date.now() - item.ts > LIMITS.cache_days * 86400000) {
+                localStorage.removeItem(key);
+                return null;
+            }
+
+            return item.segments || null;
+        }
+        catch (e) {
+            return null;
+        }
+    }
+
+    function indexGet() {
+        try {
+            var list = JSON.parse(localStorage.getItem('autoskip_index') || '[]');
+
+            return Array.isArray(list) ? list : [];
+        }
+        catch (e) {
+            return [];
+        }
+    }
+
+    function cacheSet(key, segments) {
+        try {
+            var index = indexGet();
+
+            localStorage.setItem(key, JSON.stringify({ ts: Date.now(), segments: segments }));
+
+            if (index.indexOf(key) === -1) index.push(key);
+
+            while (index.length > LIMITS.cache_max) localStorage.removeItem(index.shift());
+
+            localStorage.setItem('autoskip_index', JSON.stringify(index));
+        }
+        catch (e) { /* кеш не обязателен */ }
+    }
+
+    function load(meta) {
+        var key = cacheKey(meta);
+        var cached = cacheGet(key);
+
+        if (cached) return Promise.resolve(cached);
+
+        var id = meta.tmdb ? 'tmdb_id=' + meta.tmdb : 'imdb_id=' + meta.imdb;
+        var introdb = fetchJson(
+            'https://api.theintrodb.org/v4/media?' + id + '&season=' + meta.season + '&episode=' + meta.episode + '&details=true',
+            LIMITS.request_timeout
+        ).then(parseTheIntroDb, function () { return []; });
+
+        var hater = meta.imdb
+            ? fetchJson(
+                'https://introhater.com/api/segments/' + meta.imdb + ':' + meta.season + ':' + meta.episode,
+                LIMITS.request_timeout
+            ).then(parseIntroHater, function () { return []; })
+            : Promise.resolve([]);
+
+        return Promise.all([introdb, hater]).then(function (res) {
+            var segments = mergeSources(res[0], res[1]);
+
+            cacheSet(key, segments);
+
+            return segments;
+        });
+    }
+
+    // ===== метаданные эпизода =====
+
+    function toInt(value) {
+        var n = parseInt(value, 10);
+
+        return isNaN(n) ? null : n;
+    }
+
+    function extractMeta(data) {
+        var meta = { tmdb: null, imdb: null, season: null, episode: null };
+        var card = data && data.card;
+
+        if (!card) {
+            try {
+                var activity = window.Lampa.Activity.active();
+                card = activity && (activity.card || activity.movie);
+            }
+            catch (e) { card = null; }
+        }
+
+        if (card) {
+            meta.tmdb = toInt(card.id);
+            meta.imdb = card.imdb_id || null;
+        }
+
+        meta.season = toInt(data && data.season);
+        meta.episode = toInt(data && data.episode);
+
+        if ((meta.season == null || meta.episode == null) && data && data.title) {
+            var match = String(data.title).match(/[Ss](\d+)[\s._-]*[Ee](\d+)/);
+
+            if (match) {
+                if (meta.season == null) meta.season = toInt(match[1]);
+                if (meta.episode == null) meta.episode = toInt(match[2]);
+            }
+        }
+
+        if ((meta.season == null || meta.episode == null) && data && Array.isArray(data.playlist)) {
+            data.playlist.forEach(function (item) {
+                if (!item || item.url !== data.url) return;
+
+                if (meta.season == null) meta.season = toInt(item.season != null ? item.season : item.s);
+                if (meta.episode == null) meta.episode = toInt(item.episode != null ? item.episode : item.e);
+            });
+        }
+
+        return meta;
+    }
+
+    // ===== кнопки =====
+
+    var ui = {
+        el: null,
+        mode: '',
+        timer: null,
+        onPress: null
+    };
+
+    function injectCss() {
+        if (document.getElementById('autoskip-css')) return;
+
+        var style = document.createElement('style');
+
+        style.id = 'autoskip-css';
+        style.textContent = [
+            '.autoskip-btn{position:absolute;right:1.5em;bottom:1.5em;z-index:20;display:flex;align-items:center;padding:.8em 1.2em;border-radius:2em;',
+            'background:rgba(255,255,255,.1);color:#fff;font-size:1.2em;line-height:1.2;transition:bottom .3s,opacity .2s,transform .2s;cursor:pointer}',
+            '.autoskip-btn.autoskip-hide{display:none}',
+            '.autoskip-btn__hint{margin-left:.8em;padding:.1em .5em;border:1px solid rgba(255,255,255,.35);border-radius:.4em;font-size:.7em;opacity:.75;letter-spacing:.05em}',
+            '.autoskip-btn__progress{position:absolute;left:1.2em;right:1.2em;bottom:-.5em;height:.25em;border-radius:1em;overflow:hidden;background:rgba(255,255,255,.15);pointer-events:none}',
+            '.autoskip-btn__line{height:100%;background:#fff;transform:scaleX(1);transform-origin:left center;transition:transform .25s linear}',
+            '.autoskip-band{position:absolute;top:0;height:100%;border-radius:5em;background:rgba(150,90,255,.55)}',
+            '.player--panel-visible .autoskip-btn{bottom:12em}'
+        ].join('');
+
+        document.head.appendChild(style);
+    }
+
+    function ensureButton() {
+        if (ui.el && ui.el.parentNode) return ui.el;
+
+        injectCss();
+
+        var el = document.createElement('div');
+
+        el.className = 'autoskip-btn selector autoskip-hide';
+        el.innerHTML = '<span class="autoskip-btn__text"></span><span class="autoskip-btn__hint"></span>' +
+            '<span class="autoskip-btn__progress"><span class="autoskip-btn__line"></span></span>';
+
+        // Штатная навигация Lampa: когда контроллер на нашей кнопке, OK приходит сюда
+        el.addEventListener('hover:enter', function () { ui.press(); });
+
+        el.addEventListener('click', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            ui.press();
+        });
+
+        ui.el = el;
+        ui.text = el.querySelector('.autoskip-btn__text');
+        ui.hint = el.querySelector('.autoskip-btn__hint');
+        ui.line = el.querySelector('.autoskip-btn__line');
+
+        return el;
+    }
+
+    function mountButton() {
+        var el = ensureButton();
+        var player = document.querySelector('.player');
+
+        if (player && el.parentNode !== player) player.appendChild(el);
+        else if (!player && !el.parentNode) document.body.appendChild(el);
+    }
+
+    function clearTimer() {
+        if (ui.timer) {
+            clearInterval(ui.timer);
+            ui.timer = null;
+        }
+    }
+
+    // opts: { label, mode, onPress, seconds, onTimeout }
+    function showButton(opts) {
+        mountButton();
+
+        clearTimer();
+
+        ui.mode = opts.mode;
+        ui.onPress = opts.onPress;
+        ui.text.textContent = opts.label;
+        ui.hint.textContent = opts.seconds ? opts.seconds : 'OK';
+        ui.el.classList.remove('autoskip-hide');
+        ui.line.style.transform = 'scaleX(1)';
+
+        if (window.Lampa.Controller.enabled().name === 'player') window.Lampa.Controller.toggle('autoskip');
+
+        if (!opts.seconds) return;
+
+        var left = opts.seconds;
+
+        ui.timer = setInterval(function () {
+            left--;
+
+            if (left <= 0) {
+                clearTimer();
+                hideButton();
+                if (opts.onTimeout) opts.onTimeout();
+                return;
+            }
+
+            ui.hint.textContent = left;
+            ui.line.style.transform = 'scaleX(' + (left / opts.seconds) + ')';
+        }, 1000);
+    }
+
+    function hideButton() {
+        clearTimer();
+
+        ui.mode = '';
+        ui.onPress = null;
+
+        if (ui.el) ui.el.classList.add('autoskip-hide');
+
+        if (window.Lampa.Controller.enabled().name === 'autoskip') window.Lampa.Controller.toggle('player');
+    }
+
+    ui.press = function () {
+        var handler = ui.onPress;
+
+        if (handler) handler();
+    };
+
+    // Контроллер повторяет штатный player_skip: другие клавиши работают как в плеере
+    function addController() {
+        var Controller = window.Lampa.Controller;
+        var Panel = window.Lampa.PlayerPanel;
+        var Player = window.Lampa.Player;
+
+        Controller.add('autoskip', {
+            toggle: function () {
+                var html = Player.render();
+
+                Controller.collectionSet(html);
+                Controller.collectionFocus(ui.el, html);
+            },
+            up: function () {
+                if (Panel.visibleStatus()) Panel.hide();
+                else Panel.reveal();
+            },
+            down: Panel.toggle,
+            left: Player.toggle,
+            right: Player.toggle,
+            gone: function () {
+                if (ui.el) ui.el.classList.remove('focus');
+            },
+            back: Player.close
+        });
+    }
+
+    // ===== пропуск и возврат =====
+
+    function video() {
+        try { return window.Lampa.PlayerVideo.video(); } catch (e) { return null; }
+    }
+
+    function seek(seconds) {
+        try { window.Lampa.PlayerVideo.to(seconds); }
+        catch (e) { /* плеер мог закрыться */ }
+    }
+
+    function skip(seg) {
+        var v = video();
+
+        if (!v) return;
+
+        var from = v.currentTime;
+        var to = seg.end == null ? (v.duration || 0) : seg.end;
+
+        if (!(to > from)) return;
+
+        seg.done = true;
+        state.active = null;
+
+        seek(to);
+
+        state.skip = { from: from };
+
+        showButton({
+            label: 'Вернуть',
+            mode: 'return',
+            seconds: LIMITS.return_countdown,
+            onPress: function () {
+                var back = state.skip && state.skip.from;
+
+                state.skip = null;
+                hideButton();
+
+                if (back != null) seek(back);
+            }
+        });
+    }
+
+    function offer(seg) {
+        if (isAuto()) {
+            showButton({
+                label: 'Пропуск через',
+                mode: 'skip',
+                seconds: LIMITS.auto_countdown,
+                onPress: function () { skip(seg); },
+                onTimeout: function () { skip(seg); }
+            });
+        }
+        else {
+            showButton({
+                label: LABELS[seg.type] || 'Пропустить',
+                mode: 'skip',
+                onPress: function () { skip(seg); }
+            });
+        }
+    }
+
+    // ===== полосы на таймлайне =====
+
+    function drawBands() {
+        var v = video();
+        var layer = document.querySelector('.player-panel__timeline-segments');
+
+        if (!v || !layer || !v.duration || !state.segments.length) return;
+
+        var duration = v.duration;
+
+        Array.prototype.slice.call(layer.querySelectorAll('.autoskip-band')).forEach(function (el) {
+            el.parentNode.removeChild(el);
+        });
+
+        state.segments.forEach(function (seg) {
+            var start = Math.max(0, seg.start || 0);
+            var end = seg.end == null ? duration : Math.min(duration, seg.end);
+
+            if (end <= start) return;
+
+            var el = document.createElement('div');
+
+            el.className = 'autoskip-band';
+            el.style.left = (start / duration * 100) + '%';
+            el.style.width = ((end - start) / duration * 100) + '%';
+
+            layer.appendChild(el);
+        });
+    }
+
+    function bandsMissing() {
+        var layer = document.querySelector('.player-panel__timeline-segments');
+
+        return Boolean(layer) && !layer.querySelector('.autoskip-band');
+    }
+
+    // ===== события плеера =====
+
+    function onStart(data) {
+        state.segments = [];
+        state.active = null;
+        state.skip = null;
+        state.token++;
+
+        var token = state.token;
+
+        hideButton();
+        applyBuiltin();
+
+        if (!isEnabled()) return;
+
+        var meta = extractMeta(data);
+
+        if (!meta.tmdb && !meta.imdb) return;
+        if (meta.season == null || meta.episode == null) return;
+
+        load(meta).then(function (segments) {
+            if (token !== state.token) return;
+
+            state.segments = segments;
+
+            if (segments.length) drawBands();
+        });
+    }
+
+    function onTime(current) {
+        if (!isEnabled() || !state.segments.length) return;
+
+        if (bandsMissing()) drawBands();
+
+        var seg = findSegment(state.segments, current);
+
+        if (!seg) {
+            state.active = null;
+
+            if (ui.mode === 'skip') hideButton();
+
+            return;
+        }
+
+        if (seg.done || !isTypeEnabled(seg.type)) return;
+
+        // Полоса на кнопке убывает, как у штатной кнопки Lampa
+        if (ui.mode === 'skip' && !ui.timer) {
+            var v = video();
+            var end = seg.end == null ? (v && v.duration) || 0 : seg.end;
+            var length = end - seg.start;
+
+            if (length > 0) ui.line.style.transform = 'scaleX(' + Math.max(0, Math.min(1, (end - current) / length)) + ')';
+        }
+
+        if (ui.mode === 'return') return;
+        if (state.active === seg) return;
+
+        state.active = seg;
+
+        offer(seg);
+    }
+
+    function onDestroy() {
+        state.segments = [];
+        state.active = null;
+        state.skip = null;
+        state.token++;
+
+        hideButton();
+    }
+
+    // ===== настройки =====
+
+    function addParam(name, field, description, value) {
+        window.Lampa.SettingsApi.addParam({
+            component: 'autoskip',
+            param: { name: name, type: 'trigger', default: value },
+            field: { name: field, description: description }
+        });
+    }
+
+    function initSettings() {
+        window.Lampa.SettingsApi.addComponent({
+            component: 'autoskip',
+            name: 'Пропуск заставок',
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"></polygon><line x1="19" y1="5" x2="19" y2="19"></line></svg>'
+        });
+
+        addParam('autoskip_enabled', 'Включить плагин', 'Показывать пропуск заставок. Встроенный пропуск Lampa при этом выключается', true);
+        addParam('autoskip_auto', 'Автопропуск', 'Перематывать сам через 4 секунды, с кнопкой «Вернуть»', false);
+        addParam('autoskip_type_intro', 'Заставка', 'Пропускать сегменты intro', true);
+        addParam('autoskip_type_recap', 'Рекап', 'Пропускать сегменты recap', true);
+        addParam('autoskip_type_credits', 'Титры', 'Пропускать сегменты credits', true);
+        addParam('autoskip_type_preview', 'Превью', 'Пропускать сегменты preview', false);
+    }
+
+    // ===== запуск =====
+
+    var inited = false;
+
+    function boot() {
+        if (inited) return;
+
+        var Lampa = window.Lampa;
+
+        if (!Lampa || !Lampa.SettingsApi || !Lampa.Player || !Lampa.PlayerVideo || !Lampa.Storage ||
+            !Lampa.Controller || !Lampa.PlayerPanel) {
+            setTimeout(boot, 500);
+            return;
+        }
+
+        inited = true;
+
+        initSettings();
+        addController();
+        applyBuiltin();
+
+        Lampa.Player.listener.follow('start', onStart);
+        Lampa.Player.listener.follow('destroy', onDestroy);
+        Lampa.PlayerVideo.listener.follow('timeupdate', function (e) { onTime(e.current); });
+        Lampa.PlayerVideo.listener.follow('loadeddata', drawBands);
+
+        console.log('[autoskip] ready v' + VERSION);
+    }
+
+    if (window.Lampa && window.Lampa.Listener) {
+        window.Lampa.Listener.follow('app', function (e) {
+            if (e.type === 'ready') boot();
+        });
+    }
+
+    setTimeout(boot, 1000);
+})();
