@@ -127,6 +127,23 @@ test('Сегмент короче 5 секунд не предлагается',
     assert.deepStrictEqual(merged, [{ type: 'credits', start: 2400, end: null, source: 'theintrodb' }]);
 });
 
+test('Битые числа и форма ответа отбрасываются', () => {
+    const list = api.parseTheIntroDb({
+        intro: [
+            { start_ms: -5000, end_ms: 10000 },
+            { start_ms: '12junk', end_ms: 20000 },
+            { start_ms: 1000, end_ms: 'Infinity' },
+            { start_ms: 1000, end_ms: 4000 }
+        ],
+        recap: 'нет'
+    });
+
+    assert.deepStrictEqual(list.map((s) => [s.start, s.end]), [[1, 4]]);
+    assert.deepStrictEqual(api.parseTheIntroDb('мусор'), []);
+    assert.deepStrictEqual(api.parseIntroHater([{ start: -1, end: 10, label: 'Intro' }]), []);
+    assert.deepStrictEqual(api.parseIntroHater([{ start: 0, end: 'Infinity', label: 'Intro' }]), []);
+});
+
 test('findSegment: границы и открытый конец', () => {
     const list = [{ type: 'intro', start: 100, end: 200 }, { type: 'credits', start: 2400, end: null }];
 

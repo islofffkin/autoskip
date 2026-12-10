@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.0.0';
+    var VERSION = '1.1.0';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
@@ -33,31 +33,37 @@
 
     // ===== чистые функции: проверяются autoskip.test.cjs =====
 
+    function isNumber(value) {
+        return typeof value === 'number' && isFinite(value);
+    }
+
     function parseTheIntroDb(json) {
         var out = [];
 
-        if (!json) return out;
+        if (!json || typeof json !== 'object') return out;
 
         TYPES.forEach(function (type) {
             var list = json[type];
 
-            if (!list || !list.length) return;
+            if (!Array.isArray(list) || !list.length) return;
 
             list.forEach(function (s) {
-                if (!s) return;
+                if (!s || typeof s !== 'object') return;
 
-                var start = s.start_ms == null ? 0 : s.start_ms / 1000;
-                var end = s.end_ms == null ? null : s.end_ms / 1000;
+                var start = s.start_ms == null ? 0 : Number(s.start_ms) / 1000;
+                var end = s.end_ms == null ? null : Number(s.end_ms) / 1000;
+
+                if (!isNumber(start) || start < 0) return;
 
                 // end_ms = 0 значит «сегмента нет», null — открытый конец (титры до конца файла)
-                if (end !== null && end <= start) return;
+                if (end !== null && (!isNumber(end) || end <= start)) return;
 
                 out.push({
                     type: type,
                     start: start,
                     end: end,
-                    submissions: s.submission_count || 0,
-                    confidence: s.confidence == null ? 0 : s.confidence
+                    submissions: isNumber(s.submission_count) && s.submission_count > 0 ? s.submission_count : 0,
+                    confidence: isNumber(s.confidence) ? s.confidence : 0
                 });
             });
         });
@@ -82,15 +88,15 @@
         if (!Array.isArray(json)) return out;
 
         json.forEach(function (s) {
-            if (!s) return;
+            if (!s || typeof s !== 'object') return;
 
             var type = labelType(s.label);
             if (!type) return;
 
-            var start = parseFloat(s.start);
-            var end = parseFloat(s.end);
+            var start = Number(s.start);
+            var end = Number(s.end);
 
-            if (isNaN(start) || isNaN(end) || end <= start) return;
+            if (!isNumber(start) || start < 0 || !isNumber(end) || end <= start) return;
 
             out.push({
                 type: type,
@@ -298,19 +304,22 @@
                 xhr.timeout = timeout;
                 xhr.setRequestHeader('Accept', 'application/json');
                 xhr.onload = function () {
-                    var body = null;
+                    // 204/404 — валидный ответ «данных нет», его можно кэшировать
+                    if (xhr.status === 204 || xhr.status === 404) return finish({ ok: true, body: null });
+                    if (xhr.status < 200 || xhr.status >= 300) return finish({ ok: false, body: null });
 
-                    if (xhr.status >= 200 && xhr.status < 300) {
-                        try { body = JSON.parse(xhr.responseText); } catch (e) { body = null; }
+                    try {
+                        finish({ ok: true, body: JSON.parse(xhr.responseText) });
                     }
-
-                    finish(body);
+                    catch (e) {
+                        finish({ ok: false, body: null });
+                    }
                 };
-                xhr.onerror = xhr.ontimeout = function () { finish(null); };
+                xhr.onerror = xhr.ontimeout = function () { finish({ ok: false, body: null }); };
                 xhr.send();
             }
             catch (e) {
-                finish(null);
+                finish({ ok: false, body: null });
             }
         });
     }
@@ -327,12 +336,17 @@
 
             var item = JSON.parse(raw);
 
-            if (!item || !item.ts || Date.now() - item.ts > LIMITS.cache_days * 86400000) {
+            if (!item || !isNumber(item.ts) || Date.now() - item.ts > LIMITS.cache_days * 86400000) {
                 localStorage.removeItem(key);
                 return null;
             }
 
-            return item.segments || null;
+            if (!Array.isArray(item.segments)) return null;
+
+            return item.segments.filter(function (seg) {
+                return seg && isNumber(seg.start) && seg.start >= 0 &&
+                    (seg.end == null || (isNumber(seg.end) && seg.end > seg.start));
+            });
         }
         catch (e) {
             return null;
@@ -375,19 +389,20 @@
         var introdb = fetchJson(
             'https://api.theintrodb.org/v4/media?' + id + '&season=' + meta.season + '&episode=' + meta.episode + '&details=true',
             LIMITS.request_timeout
-        ).then(parseTheIntroDb, function () { return []; });
+        );
 
         var hater = meta.imdb
             ? fetchJson(
                 'https://introhater.com/api/segments/' + meta.imdb + ':' + meta.season + ':' + meta.episode,
                 LIMITS.request_timeout
-            ).then(parseIntroHater, function () { return []; })
-            : Promise.resolve([]);
+            )
+            : Promise.resolve({ ok: true, body: null });
 
         return Promise.all([introdb, hater]).then(function (res) {
-            var segments = mergeSources(res[0], res[1]);
+            var segments = mergeSources(parseTheIntroDb(res[0].body), parseIntroHater(res[1].body));
 
-            cacheSet(key, segments);
+            // Сбой источника не кэшируем: иначе серия останется без пропуска на неделю
+            if (res[0].ok && res[1].ok) cacheSet(key, segments);
 
             return segments;
         });
@@ -451,6 +466,11 @@
         onPress: null
     };
 
+    function controllerName() {
+        try { return window.Lampa.Controller.enabled().name || ''; }
+        catch (e) { return ''; }
+    }
+
     function injectCss() {
         if (document.getElementById('autoskip-css')) return;
 
@@ -458,8 +478,8 @@
 
         style.id = 'autoskip-css';
         style.textContent = [
-            '.autoskip-btn{position:absolute;right:1.5em;bottom:1.5em;z-index:20;display:flex;align-items:center;padding:.8em 1.2em;border-radius:2em;',
-            'background:rgba(255,255,255,.1);color:#fff;font-size:1.2em;line-height:1.2;transition:bottom .3s,opacity .2s,transform .2s;cursor:pointer}',
+            '.autoskip-btn{position:absolute;right:1.5em;bottom:1.5em;z-index:20;display:flex;align-items:center;padding:.85em 1.35em;border-radius:2em;',
+            'background:rgba(255,255,255,.1);color:#fff;font-size:1.4em;line-height:1.2;transition:bottom .3s,opacity .2s,transform .2s;cursor:pointer}',
             '.autoskip-btn.autoskip-hide{display:none}',
             '.autoskip-btn__hint{margin-left:.8em;padding:.1em .5em;border:1px solid rgba(255,255,255,.35);border-radius:.4em;font-size:.7em;opacity:.75;letter-spacing:.05em}',
             '.autoskip-btn__progress{position:absolute;left:1.2em;right:1.2em;bottom:-.5em;height:.25em;border-radius:1em;overflow:hidden;background:rgba(255,255,255,.15);pointer-events:none}',
@@ -521,7 +541,7 @@
         ui.el.classList.remove('autoskip-hide');
         ui.line.style.transform = 'scaleX(1)';
 
-        if (window.Lampa.Controller.enabled().name === 'player') window.Lampa.Controller.toggle('autoskip');
+        if (controllerName() === 'player') window.Lampa.Controller.toggle('autoskip');
 
         if (!opts.seconds) return;
 
@@ -550,7 +570,7 @@
 
         if (ui.el) ui.el.classList.add('autoskip-hide');
 
-        if (window.Lampa.Controller.enabled().name === 'autoskip') window.Lampa.Controller.toggle('player');
+        if (controllerName() === 'autoskip') window.Lampa.Controller.toggle('player');
     }
 
     ui.press = function () {
@@ -567,22 +587,34 @@
 
         Controller.add('autoskip', {
             toggle: function () {
+                if (typeof Player.render !== 'function') return;
+
                 var html = Player.render();
 
                 Controller.collectionSet(html);
                 Controller.collectionFocus(ui.el, html);
             },
             up: function () {
+                if (typeof Panel.visibleStatus !== 'function') return;
+
                 if (Panel.visibleStatus()) Panel.hide();
                 else Panel.reveal();
             },
-            down: Panel.toggle,
-            left: Player.toggle,
-            right: Player.toggle,
+            down: function () {
+                if (typeof Panel.toggle === 'function') Panel.toggle();
+            },
+            left: function () {
+                if (typeof Player.toggle === 'function') Player.toggle();
+            },
+            right: function () {
+                if (typeof Player.toggle === 'function') Player.toggle();
+            },
             gone: function () {
                 if (ui.el) ui.el.classList.remove('focus');
             },
-            back: Player.close
+            back: function () {
+                if (typeof Player.close === 'function') Player.close();
+            }
         });
     }
 
@@ -593,6 +625,8 @@
     }
 
     function seek(seconds) {
+        if (!isNumber(seconds)) return;
+
         try { window.Lampa.PlayerVideo.to(seconds); }
         catch (e) { /* плеер мог закрыться */ }
     }
@@ -602,8 +636,13 @@
 
         if (!v) return;
 
-        var from = v.currentTime;
-        var to = seg.end == null ? (v.duration || 0) : seg.end;
+        var from = Number(v.currentTime);
+        var duration = Number(v.duration);
+        var to = seg.end == null ? duration : Number(seg.end);
+
+        if (!isNumber(from) || !isNumber(to)) return;
+
+        if (isNumber(duration) && duration > 0) to = Math.min(to, duration);
 
         if (!(to > from)) return;
 
@@ -720,7 +759,13 @@
     }
 
     function onTime(current) {
-        if (!isEnabled() || !state.segments.length) return;
+        if (!isEnabled()) {
+            if (ui.mode) hideButton();
+
+            return;
+        }
+
+        if (!state.segments.length) return;
 
         if (bandsMissing()) drawBands();
 
@@ -734,7 +779,14 @@
             return;
         }
 
-        if (seg.done || !isTypeEnabled(seg.type)) return;
+        if (seg.done || !isTypeEnabled(seg.type)) {
+            if (ui.mode === 'skip') hideButton();
+
+            return;
+        }
+
+        // Пока кнопка на экране, фокус должен вернуться на неё после закрытия панели
+        if (ui.mode && controllerName() === 'player') window.Lampa.Controller.toggle('autoskip');
 
         // Полоса на кнопке убывает, как у штатной кнопки Lampa
         if (ui.mode === 'skip' && !ui.timer) {
@@ -768,7 +820,12 @@
         window.Lampa.SettingsApi.addParam({
             component: 'autoskip',
             param: { name: name, type: 'trigger', default: value },
-            field: { name: field, description: description }
+            field: { name: field, description: description },
+            onChange: function () {
+                applyBuiltin();
+
+                if (!isEnabled()) hideButton();
+            }
         });
     }
 

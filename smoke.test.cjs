@@ -237,6 +237,23 @@ setTimeout(() => {
     assert.strictEqual(bands.length, 1, 'на таймлайне должна быть фиолетовая полоса');
     assert.strictEqual(bands[0].style.left, (100 / 3000 * 100) + '%');
 
-    console.log('smoke ok: автопропуск, возврат, повторная кнопка, клик без двойного вызова, полоса');
+    // Выключили плагин на ходу: кнопка прячется, отсчёт не срабатывает
+    store.set('autoskip_enabled', 'false');
+    Lampa.PlayerVideo.listener.send('timeupdate', { current: 150 });
+
+    assert.strictEqual(button.classList.contains('autoskip-hide'), true, 'после выключения кнопки нет');
+
+    store.set('autoskip_enabled', 'true');
+
+    // Сбой API не должен кэшироваться: серия без кэша повторит запрос при следующем запуске
+    Lampa.Player.listener.send('destroy');
+    Lampa.Player.listener.send('start', { card: { id: 222 }, season: 1, episode: 1, url: 'y' });
+
+    setTimeout(() => {
+        assert.strictEqual(store.has('autoskip_222_s1_e1'), false, 'ошибку сети не кэшируем');
+        assert.strictEqual(store.has('autoskip_111_s1_e1'), true, 'успешный ответ остался в кэше');
+
+        console.log('smoke ok: автопропуск, возврат, повторная кнопка, клик, выключение, сбой API не кэшируется');
+    }, 10);
 }, 10);
 
